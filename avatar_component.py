@@ -2,8 +2,8 @@
 avatar_component.py
 AI Interviewer Avatar — state-machine video panel
 
-Starts a single background HTTP file-server (127.0.0.1 only) to stream the three
-MP4 clips without re-encoding them as base64 on every Streamlit rerun.
+Videos are embedded as base64 data URIs so they work on any deployment
+(Streamlit Cloud, Render, etc.) without a local file server.
 
 State machine:
   "new_final_question"  →  new_final_question.mp4 loops + AI audio plays
@@ -13,50 +13,30 @@ State machine:
 
 from __future__ import annotations
 
-import functools
-import http.server
+import base64
 import os
-import socketserver
-import threading
 
 import streamlit.components.v1 as components
 
 # ── Module-level constants ─────────────────────────────────────────────────────
 _DIR: str = os.path.dirname(os.path.abspath(__file__))
-_server_port: int | None = None
-_httpd: socketserver.TCPServer | None = None
+
+# ── Video base64 cache (loaded once per process) ──────────────────────────────
+_video_cache: dict[str, str] = {}
 
 
-# ── Background file-server ────────────────────────────────────────────────────
-
-class _CORSHandler(http.server.SimpleHTTPRequestHandler):
-    """Serve files from the interview directory with CORS + cache headers."""
-
-    def end_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Cache-Control", "public, max-age=3600")
-        super().end_headers()
-
-    def log_message(self, *args) -> None:  # noqa: ANN002
-        pass  # suppress request logs inside Streamlit output
-
-
-def _ensure_server() -> int:
-    """Start the background file-server once; return its port number."""
-    global _server_port, _httpd
-
-    if _server_port is not None:
-        return _server_port
-
-    handler = functools.partial(_CORSHandler, directory=_DIR)
-    _httpd = socketserver.TCPServer(("127.0.0.1", 0), handler)
-    _httpd.allow_reuse_address = True
-    _server_port = _httpd.server_address[1]
-
-    t = threading.Thread(target=_httpd.serve_forever, daemon=True)
-    t.start()
-    return _server_port
+def _video_data_uri(filename: str) -> str:
+    """Return a base64 data URI for the given MP4 file (cached)."""
+    if filename not in _video_cache:
+        path = os.path.join(_DIR, filename)
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                _video_cache[filename] = (
+                    "data:video/mp4;base64," + base64.b64encode(f.read()).decode("utf-8")
+                )
+        else:
+            _video_cache[filename] = ""  # missing file → blank src
+    return _video_cache[filename]
 
 
 # ── Public render function ────────────────────────────────────────────────────
@@ -76,10 +56,9 @@ def render_avatar_panel(
     new_waiting  → gray   border / glow  (waiting for candidate)
     new_hearing  → blue   border / glow  (interviewer listening)
     """
-    port  = _ensure_server()
-    q_url = f"http://127.0.0.1:{port}/new_final_question.mp4"
-    w_url = f"http://127.0.0.1:{port}/new_waiting.mp4"
-    h_url = f"http://127.0.0.1:{port}/new_hearing.mp4"
+    q_url = _video_data_uri("new_final_question.mp4")
+    w_url = _video_data_uri("new_waiting.mp4")
+    h_url = _video_data_uri("new_hearing.mp4")
 
     _C = {
         "new_final_question": ("#22C55E", "rgba(34,197,94,0.35)",   "Asking Question"),
