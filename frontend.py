@@ -10,7 +10,7 @@ from langgraph.types import Command
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from backnend import (
-    preprocess, information_retrival, workflow,
+    preprocess, preprocess_jd, information_retrival, workflow,
     question_to_audio_b64, text_to_audio_b64, transcribe_audio
 )
 from avatar_component import render_avatar_panel
@@ -40,6 +40,9 @@ _DEFAULTS = {
     "voice_mode": True,            # True = voice interview, False = text
     "current_audio_b64": "",       # base64 audio of current question
     "current_feedback_b64": "",    # base64 audio of last feedback
+    "interview_mode": "resume_only",  # NEW: "resume_only" | "resume_jd"
+    "jd_text": "",                    # NEW: raw JD text from the textarea
+    "jd_context": "",                 # NEW: cleaned JD text passed to the graph
 }
 for _k, _v in _DEFAULTS.items():
     if _k not in st.session_state:
@@ -377,6 +380,29 @@ def page_upload():
     left, right = st.columns([1.2, 0.8], gap="large")
 
     with left:
+        # ── Interview Mode Selector ─────────────────────────────────────────
+        st.subheader("🧭 Interview Mode")
+        mode_choice = st.radio(
+            "Choose how questions should be generated",
+            options=["Resume Only", "Resume + Job Description"],
+            horizontal=True,
+            index=0 if st.session_state.interview_mode == "resume_only" else 1,
+            key="mode_selector",
+            label_visibility="collapsed",
+        )
+        st.session_state.interview_mode = (
+            "resume_only" if mode_choice == "Resume Only" else "resume_jd"
+        )
+
+        if st.session_state.interview_mode == "resume_jd":
+            st.session_state.jd_text = st.text_area(
+                "Paste the Job Description",
+                value=st.session_state.jd_text,
+                height=170,
+                placeholder="Paste the full job description here (required skills, responsibilities, experience level, etc.)…",
+                key="jd_textarea",
+            )
+
         st.subheader("📄 Upload Your Resume")
         uploaded = st.file_uploader(
             "Supported formats: PDF, DOCX",
@@ -387,7 +413,15 @@ def page_upload():
         if uploaded:
             st.success(f"✅ Ready: **{uploaded.name}**")
 
-            if st.button("🔍 Process Resume", type="primary", use_container_width=True):
+            # Validation: JD is required only in Resume + JD mode
+            jd_missing = (
+                st.session_state.interview_mode == "resume_jd"
+                and not st.session_state.jd_text.strip()
+            )
+            if jd_missing:
+                st.warning("⚠️ Please paste the Job Description above to continue in Resume + Job Description mode.")
+
+            if st.button("🔍 Process Resume", type="primary", use_container_width=True, disabled=jd_missing):
                 with st.spinner("Extracting education, skills, and projects from your resume…"):
                     suffix = "." + uploaded.name.rsplit(".", 1)[-1].lower()
                     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -397,6 +431,12 @@ def page_upload():
                     context = preprocess(tmp_path)
                     info = information_retrival(context)
                     st.session_state.extracted_info = info
+
+                    # Clean and store JD context (empty string in resume-only mode)
+                    if st.session_state.interview_mode == "resume_jd":
+                        st.session_state.jd_context = preprocess_jd(st.session_state.jd_text)
+                    else:
+                        st.session_state.jd_context = ""
                 st.rerun()
 
         # Mode toggle + Start Interview — shown once resume is processed
@@ -429,6 +469,8 @@ def page_upload():
                             "education": info.education,
                             "skills": info.skills,
                             "projects": info.projects,
+                            "interview_mode": st.session_state.interview_mode,
+                            "jd_context": st.session_state.get("jd_context", ""),
                             "history": [],
                             "current_depth": 0,
                             "covered_topics": [],
@@ -473,6 +515,10 @@ def page_upload():
                         st.markdown(f"• {p}")
                 else:
                     st.write("_No projects found_")
+
+            if st.session_state.interview_mode == "resume_jd" and st.session_state.get("jd_context"):
+                with st.expander("🧭 Job Description (used for questions)", expanded=False):
+                    st.write(st.session_state.jd_context)
         else:
             st.info("👆 Upload and process your resume to see the extracted profile here.")
 

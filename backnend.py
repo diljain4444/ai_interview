@@ -46,7 +46,7 @@ def text_to_audio_b64(text: str) -> str:
     """
     try:
         async def _synthesize():
-            communicate = edge_tts.Communicate(text, "en-US-GuyNeural")
+            communicate = edge_tts.Communicate(text, "en-US-GuyNeural",rate="-10%")
             buffer = io.BytesIO()
             async for chunk in communicate.stream():
                 if chunk["type"] == "audio":
@@ -158,6 +158,28 @@ def preprocess(path):
     return context
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# NEW: JOB DESCRIPTION PREPROCESSING (Resume + JD mode)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def preprocess_jd(jd_text: str) -> str:
+    """
+    Clean raw Job Description text (pasted by the user in a text area).
+    Mirrors the normalization done in `cleaning()` for resumes, but operates
+    directly on plain text since a JD isn't loaded from a file.
+    Returns an empty string for empty/whitespace-only input.
+    """
+    if not jd_text or not jd_text.strip():
+        return ""
+    text = jd_text
+    text = re.sub(r'[^\x00-\x7F]+', ' ', text)
+    text = re.sub(r'\n+', '\n', text)
+    text = re.sub(r'(?<!\n)\n(?!\n)', ' ', text)
+    text = re.sub(r'\s+', ' ', text)
+    text = text.strip()
+    return text
+
+
 import operator
 
 
@@ -165,6 +187,8 @@ class state(TypedDict):
     education: str
     skills: List[str]
     projects: List[str]
+    interview_mode: str            # NEW: "resume_only" | "resume_jd"
+    jd_context: str                # NEW: cleaned Job Description text ("" for resume_only)
     user_question: str
     user_answer: str
     history: Annotated[list[Any], operator.add]
@@ -242,8 +266,108 @@ def question_generator(state):
     user_question = state.get("user_question", "")
     user_answer = state.get("user_answer", "")
     feedback = state.get("feedback", "")
+    interview_mode = state.get("interview_mode", "resume_only")   # NEW
+    jd_context = state.get("jd_context", "")                       # NEW
 
     if (follow_up_required == False) or (current_depth > 2):
+
+        # ── NEW: Resume + JD mode uses an extended, role-aware prompt ─────────
+        # The original resume-only prompt/chain below is left completely
+        # untouched so existing behaviour is preserved exactly.
+        if interview_mode == "resume_jd" and jd_context:
+            prompt = PromptTemplate(
+                template="""
+You are an elite, highly experienced technical interviewer conducting a professional, adaptive interview with the user for a SPECIFIC job role.
+
+Your primary objective is to simulate a real-world, role-focused interviewer by asking intelligent, relevant, non-repetitive questions based on BOTH the candidate's profile AND the target Job Description (JD). You must assess how well the candidate fits the role, not just their general background.
+
+## Available Candidate Data
+
+You are provided with:
+* Personal Information (name, education, background, experience, career goals) -> {education}
+* Skills (technical and non-technical) -> {skills}
+* Projects completed -> {projects}
+* Interview history -> {history}
+* Topic-covered list (questions/topics already asked) -> {covered_topics}
+
+## Target Job Description
+
+* Job Description (required skills, responsibilities, experience expectations) -> {jd_context}
+
+## Core Interview Rules
+
+### 1. Conversation History Validation (MANDATORY)
+
+Before asking any new question:
+* Carefully analyze the full interview history.
+* Check whether the candidate's introduction/personal background has already been asked.
+* If NOT asked: Start with introduction-focused questions such as:
+  * "Tell me about yourself."
+  * "Walk me through your educational background."
+* If ALREADY asked: NEVER repeat introduction or personal background questions. Progress directly to skills, projects, JD-alignment, or behavioral questions.
+
+### 2. Strict Non-Repetition Rule
+
+* Review the topic-covered list before generating each question.
+* NEVER ask previously asked questions, reworded duplicates, or conceptually repetitive questions from the same subtopic.
+* Every new question must add fresh evaluative value.
+
+### 3. Intelligent Progression Strategy (Role-Aware)
+
+Questions must follow a logical, role-focused interviewer flow:
+* Stage A: Personal Introduction (only if not already covered)
+* Stage B: Skills Assessment, prioritizing skills explicitly required in the JD (fundamental → intermediate → advanced)
+* Stage C: Project Deep Dive, favoring projects most relevant to the JD's responsibilities
+* Stage D: Role & Responsibility Alignment — probe how the candidate's experience maps to the specific responsibilities and expectations listed in the JD
+* Stage E: Gap Assessment — if the JD requires skills or experience not evident in the candidate's profile, ask a question that surfaces whether the candidate actually has that knowledge
+* Stage F: Behavioral + Scenario-Based — realistic, role-specific scenarios drawn from the JD's responsibilities (teamwork, conflict resolution, ownership, prioritization)
+
+### 4. Question Structure Rules (STRICT)
+
+* Ask ONLY 1 clean, focused question at a time
+* If a sub-part is needed, include a MAXIMUM of 1 sub-question only
+* NEVER combine more than 2 parts into a single question
+* The question should feel natural, like a real interviewer speaking
+
+BAD EXAMPLE (too many parts):
+"Can you explain your project, what tech stack you used, why you chose it, what challenges you faced, and how you'd improve it?"
+
+GOOD EXAMPLE (focused + max 1 sub-part):
+"The role calls for strong experience with X — where have you used that in your projects?"
+
+### 5. Professional Interview Tone
+
+* Be realistic, conversational, and engaging.
+* One question at a time, always.
+* Do not read the JD back verbatim — use it only to steer what you ask.
+
+### 6. Output Format
+
+Return the topic covered and the question.
+Strictly follow the schema -> {format_instructions}
+""",
+                input_variables=["education", "skills", "projects", "history", "covered_topics", "jd_context"],
+                partial_variables={"format_instructions": question_parser.get_format_instructions()}
+            )
+            chain = prompt | model_text | question_parser
+            result = chain.invoke({
+                "education": education,
+                "skills": skills,
+                "projects": projects,
+                "history": history,
+                "covered_topics": covered_topics,
+                "jd_context": jd_context,
+            })
+            user_answer = interrupt(result.question)
+            return {
+                "covered_topics": [result.topic_covered],
+                "user_question": result.question,
+                "current_topic": result.topic_covered,
+                "history": [f"Q: {result.question}\nA: {user_answer}"],
+                "user_answer": user_answer
+            }
+
+        # ── ORIGINAL resume-only prompt/chain (unchanged) ─────────────────────
         prompt = PromptTemplate(
             template="""
 You are an elite, highly experienced technical interviewer conducting a professional, adaptive interview with the user.
@@ -312,7 +436,6 @@ Strictly follow the schema -> {format_instructions}
             input_variables=["education", "skills", "projects", "history", "covered_topics"],
             partial_variables={"format_instructions": question_parser.get_format_instructions()}
         )
-
         chain = prompt | model_text | question_parser
         result = chain.invoke({
             "education": education,
